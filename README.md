@@ -22,7 +22,7 @@ Abra `http://127.0.0.1:3000` no computador que executa a aplicação. A API de d
 | Local | Crie um workspace em Preferências e importe seus próprios arquivos. |
 | Com IA | Configure `GROQ_API_KEY` no processo ou nas configurações seguras da nuvem. Defina `GROQ_MODEL` se necessário e autorize o contexto na interface. |
 
-Consulte [.env.example](.env.example) para as variáveis aceitas. Para execução direta, exporte as variáveis no shell ou use `uv run --env-file` com um arquivo local. O Compose lê o arquivo local `.env` para interpolação. O volume local fica em `.insight/` por padrão. Faça backup de todo o diretório de dados.
+Consulte [.env.example](.env.example) para as variáveis aceitas. Para execução direta, exporte as variáveis no shell ou use `uv run --env-file` com um arquivo local. O Compose lê o arquivo local `.env` para interpolação. O volume local fica em `.insight/` por padrão. Faça backup de todo o diretório de dados. O histórico em Meus dados acompanha os lotes depois de recarregar a página. Use a opção de conservar originais durante a importação para permitir o download posterior pelo catálogo.
 
 Para Docker, execute `docker compose up --build`. O Compose publica a porta somente na interface local. Em um ambiente com proxy TLS corporativo, o build direto aceita a CA gerenciada com `docker build --secret id=insight_ca,src="$SSL_CERT_FILE" -t insight-local .` em Bash. O arquivo permanece fora da imagem. O aplicativo é de usuário único. Consulte o [modelo de ameaças](docs/THREAT_MODEL.md) antes de expor o serviço.
 

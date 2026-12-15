@@ -13,7 +13,7 @@ const modules = [
 test('capture os onze módulos reais',async({page})=>{
   test.skip(!process.env.INSIGHT_CAPTURE,'Captura explícita com INSIGHT_CAPTURE=1.')
   test.setTimeout(180_000)
-  const output=path.resolve(process.cwd(),'../docs/screenshots')
+  const output=path.resolve(process.cwd(),process.env.INSIGHT_CAPTURE_DIR || '../docs/screenshots')
   await mkdir(output,{recursive:true})
   for(const [route,title,file] of modules){
     await page.goto('/#'+route)

@@ -20,13 +20,21 @@ def check_shape(rows, columns):
         raise ValueError(f"Limite de {MAX_ROWS:,} linhas e {MAX_COLUMNS} colunas por tabela.")
 
 
-def bounded_rows(rows, check=None):
-    header = next(rows, None)
+def column_names(header):
     if not header or len(header) > MAX_COLUMNS:
         raise ValueError("Cabeçalho ausente ou muito largo.")
     names = [str(value).strip() if value is not None else "" for value in header]
-    if len(set(names)) != len(names) or not all(names):
+    if len({name.casefold() for name in names}) != len(names) or not all(names):
         raise ValueError("O cabeçalho deve ter nomes únicos e preenchidos.")
+    return names
+
+
+TYPES = {"text": pl.String, "integer": pl.Int64, "decimal": pl.Float64,
+         "date": pl.Date, "boolean": pl.Boolean}
+
+
+def bounded_rows(rows, check=None):
+    names = column_names(next(rows, None))
     records = []
     for index, row in enumerate(rows, 2):
         if check and index % 2048 == 0:
@@ -137,9 +145,7 @@ def parse_file(filename, payload, delimiter=None, encoding="utf-8", sheet=None, 
     if check:
         check()
     if types:
-        allowed = {"text": pl.String, "integer": pl.Int64, "decimal": pl.Float64,
-                   "date": pl.Date, "boolean": pl.Boolean}
-        frame = frame.with_columns(pl.col(name).cast(allowed[kind], strict=True) for name, kind in types.items())
+        frame = frame.with_columns(pl.col(name).cast(TYPES[kind], strict=True) for name, kind in types.items())
     return frame
 
 
@@ -290,15 +296,23 @@ def quality(frame, rules):
         spec = rule["data"]
         name = spec["column"]
         kind = spec["rule"]
-        violations = None
+        violations = evaluated = None
         if name in frame.columns:
             series = frame[name]
+            present = series.drop_nulls()
             if kind == "not_null":
-                violations = series.null_count()
+                violations, evaluated = series.null_count(), series.len()
             elif kind == "unique":
-                violations = series.drop_nulls().len() - series.drop_nulls().n_unique()
+                violations, evaluated = present.len() - present.n_unique(), present.len()
             elif kind == "range" and series.dtype.is_numeric():
-                violations = ((series < spec["min"]) | (series > spec["max"])).sum()
-        result.append({**rule, "violations": violations, "status": "not_applicable" if violations is None else
-                       "pass" if violations == 0 else "fail"})
+                mask = (present < spec["min"]) | (present > spec["max"])
+                if series.dtype.is_float():
+                    mask = mask | ~present.is_finite()
+                violations, evaluated = mask.sum(), present.len()
+            elif kind == "allowed_values" and series.dtype == pl.String:
+                violations, evaluated = (~present.is_in(spec["values"])).sum(), present.len()
+            elif kind == "pattern" and series.dtype == pl.String:
+                violations, evaluated = (~present.str.contains(spec["pattern"])).sum(), present.len()
+        result.append({**rule, "violations": violations if evaluated else None, "evaluated": evaluated or 0,
+                       "status": "not_applicable" if not evaluated else "pass" if violations == 0 else "fail"})
     return result

@@ -1,5 +1,6 @@
 import { useState } from 'react'
-import { api, number, type Value } from './api'
+import { useQuery } from '@tanstack/react-query'
+import { api, number, type Artifact, type Result, type Value } from './api'
 import type { PageContext } from './main'
 import { Chart, DataTable, ErrorBox, Panel } from './ui'
 
@@ -63,22 +64,51 @@ export function Inspections({ctx}: {ctx:PageContext}) {
   </Panel>
 }
 
+type Metric = Artifact<{dataset_id:string; definition:string; calculation?:{aggregation:string; column:string}}>
+
 export function Semantics({ctx}: {ctx:PageContext}) {
   const [title,setTitle]=useState('')
   const [definition,setDefinition]=useState('')
+  const [aggregation,setAggregation]=useState('')
+  const [column,setColumn]=useState('*')
   const [error,setError]=useState<unknown>()
   const [saved,setSaved]=useState(false)
+  const [result,setResult]=useState<Result>()
+  const [busy,setBusy]=useState(false)
+  const metrics=useQuery({queryKey:[ctx.base,'metric'],queryFn:()=>api<Metric[]>(ctx.base+'/artifacts/metric')})
+  const scoped=metrics.data?.filter(metric=>metric.data.dataset_id===ctx.dataset?.id) || []
+  const allowedColumns=ctx.dataset?.schema.filter(item=>['count','count_distinct'].includes(aggregation) ||
+    item.role==='numeric' || (['min','max'].includes(aggregation) && item.role==='temporal')) || []
   async function add(){
     setSaved(false);setError(undefined)
     try {
-      await api(ctx.base+'/artifacts/metric','POST',{title,data:{definition,dataset_id:ctx.dataset?.id}})
-      setSaved(true);setTitle('');setDefinition('');ctx.refresh()
+      await api(ctx.base+'/artifacts/metric','POST',{title,data:{definition,dataset_id:ctx.dataset?.id,
+        calculation:aggregation?{aggregation,column}:undefined}})
+      setSaved(true);setTitle('');setDefinition('');await metrics.refetch()
     } catch(err){setError(err)}
+  }
+  async function execute(id:string){
+    setBusy(true);setError(undefined);setResult(undefined)
+    try {setResult(await api<Result>(ctx.base+'/metrics/'+id+'/execute','POST'))}
+    catch(err){setError(err)} finally{setBusy(false)}
   }
   return <Panel title="Definições de negócio" detail={ctx.dataset?.name}>
     <form className="panel-body stack" onSubmit={event=>{event.preventDefault();void add()}}><div className="form-grid">
       <label>Métrica<input required maxLength={100} value={title} onChange={event=>setTitle(event.target.value)}/></label>
-      <label>Definição confirmada<input required maxLength={500} value={definition} onChange={event=>setDefinition(event.target.value)} placeholder="Fórmula, unidade e granularidade"/></label>
-    </div><div className="inline-actions"><button className="button secondary">Salvar definição</button>{saved&&<span role="status">Definição adicionada ao contexto do dataset.</span>}</div><ErrorBox error={error}/></form>
+      <label>Definição confirmada<input required={!aggregation} maxLength={500} value={definition} onChange={event=>setDefinition(event.target.value)} placeholder="Fórmula, unidade e granularidade"/></label>
+      <label>Cálculo<select value={aggregation} onChange={event=>{setAggregation(event.target.value);setColumn(event.target.value==='count'?'*':'')}}>
+        <option value="">Somente definição</option><option value="count">Contagem</option><option value="count_distinct">Contagem distinta</option>
+        <option value="sum">Soma</option><option value="avg">Média</option><option value="min">Mínimo</option><option value="max">Máximo</option>
+      </select></label>
+      {!!aggregation && <label>Coluna<select required value={column} onChange={event=>setColumn(event.target.value)}>
+        <option value="">Selecione</option>{aggregation==='count'&&<option value="*">Registros</option>}
+        {allowedColumns.map(item=><option key={item.name}>{item.name}</option>)}
+      </select></label>}
+    </div><div className="inline-actions"><button className="button secondary">Salvar definição</button>{saved&&<span role="status">Definição salva para este dataset.</span>}</div><ErrorBox error={error || metrics.error}/></form>
+    {!!scoped.length&&<div className="simple-list">{scoped.map(item=>item.data.calculation?
+      <button key={item.id} disabled={busy} onClick={()=>void execute(item.id)}><span><b>{item.title}</b><small>{item.data.definition || item.data.calculation.column}</small></span>Calcular</button>:
+      <div key={item.id} className="panel-body"><strong>{item.title}</strong><p>{item.data.definition}</p></div>)}</div>}
+    {result&&<div className="panel-body stack"><DataTable result={result}/><details><summary>Evidências da métrica</summary><pre>{result.sql}</pre>
+      {result.evidence?.datasets.map(item=><small className="mono" key={item.id}>{item.table} · v{item.version} · {item.hash.slice(0,16)}</small>)}</details></div>}
   </Panel>
 }

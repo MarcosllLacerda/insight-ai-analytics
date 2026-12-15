@@ -1,4 +1,5 @@
 """Read-only SQL policy and disposable DuckDB workers."""
+import hashlib
 import json
 import multiprocessing as mp
 import os
@@ -16,6 +17,8 @@ from .analytics import safe_json
 TIMEOUT = float(os.environ.get("INSIGHT_SQL_TIMEOUT", "12"))
 MEMORY = os.environ.get("INSIGHT_SQL_MEMORY", "256MB")
 MAX_ROWS = 1000
+CACHE_TTL = 300
+CACHE_LIMIT = 32
 LOCK = threading.Lock()
 SLOTS = threading.BoundedSemaphore(2)
 RUNNING = {}
@@ -85,8 +88,17 @@ def _worker(channel, query, table_paths, limit, offset):
                         raise ValueError("As tabelas da consulta excedem 128 MiB antes da descompressão em memória.")
                     connection.register(name, parquet.read(use_threads=False))
             result = connection.execute(f"SELECT * FROM ({query}) AS insight_result LIMIT {limit + 1} OFFSET {offset}")
-            columns = [item[0] for item in result.description]
-            rows = result.fetchall()
+            columns = [column[0] for column in result.description]
+            types = [str(column[1]) for column in result.description]
+            if any("TIMESTAMP WITH TIME ZONE" in kind for kind in types):
+                table = result.to_arrow_table()
+                values = [column.to_pylist() for column in table.columns]
+                for index, kind in enumerate(types):
+                    if kind in {"HUGEINT", "UHUGEINT"}:
+                        values[index] = [int(value) if value is not None else None for value in values[index]]
+                rows = list(zip(*values, strict=True))
+            else:
+                rows = result.fetchall()
             result = {"columns": columns, "rows": safe_json(rows[:limit]), "has_more": len(rows) > limit,
                       "returned_rows": min(len(rows), limit), "offset": offset, "limit": limit}
             encoded = json.dumps(result, default=str, ensure_ascii=False)
@@ -100,6 +112,47 @@ def _worker(channel, query, table_paths, limit, offset):
         channel.close()
 
 
+def cache_key(normalized, datasets, limit, offset):
+    if not datasets:
+        return None
+    tree = sqlglot.parse_one(normalized, read="duckdb")
+    volatile = {"CURRENT_DATE", "CURRENT_TIMESTAMP", "ANY_VALUE", "FIRST_VALUE", "LAST_VALUE", "GROUP_CONCAT"}
+    if any(isinstance(node, exp.TableSample) or isinstance(node, exp.Func) and node.sql_name() in volatile
+           for node in tree.walk()):
+        return None
+    if not tree.args.get("order"):
+        aggregate = (isinstance(tree, exp.Select) and not tree.args.get("group")
+                     and not tree.args.get("with_") and not tree.args.get("joins")
+                     and not any(isinstance(node, (exp.Window, exp.Subquery)) for node in tree.walk())
+                     and all(isinstance(node.unalias(), (exp.Count, exp.Sum, exp.Avg, exp.Min, exp.Max))
+                             for node in tree.expressions))
+        if not aggregate:
+            return None
+    identity = json.dumps(["sql-result-v1", normalized, datasets, limit, offset], sort_keys=True)
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
+def read_cache(workspace, key):
+    with store.database() as db:
+        item = db.execute("SELECT result FROM sql_cache WHERE workspace_id=? AND cache_key=? AND expires_at>?",
+                          (workspace, key, time.time())).fetchone()
+    return json.loads(item[0]) if item else None
+
+
+def write_cache(workspace, key, result):
+    content = json.dumps(result, ensure_ascii=False)
+    if len(content.encode()) > 256 * 1024:
+        return
+    now = time.time()
+    with store.database() as db:
+        db.execute("DELETE FROM sql_cache WHERE workspace_id=? AND expires_at<=?", (workspace, now))
+        db.execute("INSERT OR REPLACE INTO sql_cache VALUES (?,?,?,?)",
+                   (workspace, key, content, now + CACHE_TTL))
+        db.execute("""DELETE FROM sql_cache WHERE workspace_id=? AND cache_key NOT IN
+            (SELECT cache_key FROM sql_cache WHERE workspace_id=? ORDER BY expires_at DESC LIMIT ?)""",
+                   (workspace, workspace, CACHE_LIMIT))
+
+
 def cancel(workspace, run_id):
     with LOCK:
         running = RUNNING.get((workspace, run_id))
@@ -110,12 +163,17 @@ def cancel(workspace, run_id):
     return bool(running)
 
 
-def execute(workspace, query, run_id=None, limit=100, offset=0, origin="manual"):
+def execute(workspace, query, run_id=None, limit=100, offset=0, origin="manual", use_cache=False):
     run_id = run_id or store.identifier()
     start = time.monotonic()
     status = "failed"
     data = None
-    evidence = {"datasets": [], "timeout_seconds": TIMEOUT, "memory_limit": MEMORY}
+    evidence = {"datasets": [], "timeout_seconds": TIMEOUT, "memory_limit": MEMORY, "cache_hit": False}
+    with store.database() as db:
+        reserved = db.execute("INSERT OR IGNORE INTO activity VALUES (?,?,?,?,?,?,?,?,?)",
+                              (run_id, workspace, query, origin, store.now(), 0, "running", 0, "{}"))
+        if not reserved.rowcount:
+            raise ValueError("Identificador de consulta já em uso.")
     try:
         try:
             normalized, tables = validate(query, store.datasets(workspace))
@@ -125,60 +183,68 @@ def execute(workspace, query, run_id=None, limit=100, offset=0, origin="manual")
             {"id": x["id"], "table": x["table_name"], "version": x["version"], "hash": x["hash"]}
             for x in tables
         ]
-        if not SLOTS.acquire(blocking=False):
-            raise ValueError("O motor está ocupado. Tente novamente em instantes.")
-        try:
-            ctx = mp.get_context("spawn")
-            receiver, sender = ctx.Pipe(duplex=False)
-            process = ctx.Process(target=_worker, args=(
-                sender, normalized, [(x["table_name"], str(store.path(x["id"]))) for x in tables], limit, offset,
-            ), daemon=True)
-            aborted = threading.Event()
-            with LOCK:
-                if (workspace, run_id) in RUNNING:
-                    receiver.close()
-                    sender.close()
-                    raise ValueError("Identificador de consulta já em uso.")
-                try:
-                    process.start()
-                except BaseException:
-                    receiver.close()
-                    sender.close()
-                    raise
-                RUNNING[workspace, run_id] = (process, aborted)
-            sender.close()
+        key = cache_key(normalized, evidence["datasets"], limit, offset) if use_cache else None
+        data = read_cache(workspace, key) if key else None
+        if data is not None:
+            status = "ok"
+            evidence["cache_hit"] = True
+        else:
+            if not SLOTS.acquire(blocking=False):
+                raise ValueError("O motor está ocupado. Tente novamente em instantes.")
             try:
-                if not receiver.poll(TIMEOUT):
-                    raise ValueError("A consulta atingiu o limite de tempo.")
-                try:
-                    success, payload = receiver.recv()
-                except EOFError as exc:
-                    if aborted.is_set():
-                        raise ValueError("Consulta cancelada.") from exc
-                    raise ValueError("A consulta foi interrompida pelo motor.") from exc
-                if aborted.is_set():
-                    raise ValueError("Consulta cancelada.")
-                if not success:
-                    raise ValueError(payload)
-                data = payload
-                status = "ok"
-            finally:
+                ctx = mp.get_context("spawn")
+                receiver, sender = ctx.Pipe(duplex=False)
+                process = ctx.Process(target=_worker, args=(
+                    sender, normalized, [(x["table_name"], str(store.path(x["id"]))) for x in tables], limit, offset,
+                ), daemon=True)
+                aborted = threading.Event()
                 with LOCK:
-                    RUNNING.pop((workspace, run_id), None)
+                    if (workspace, run_id) in RUNNING:
+                        receiver.close()
+                        sender.close()
+                        raise ValueError("Identificador de consulta já em uso.")
+                    try:
+                        process.start()
+                    except BaseException:
+                        receiver.close()
+                        sender.close()
+                        raise
+                    RUNNING[workspace, run_id] = (process, aborted)
+                sender.close()
+                try:
+                    if not receiver.poll(TIMEOUT):
+                        raise ValueError("A consulta atingiu o limite de tempo.")
+                    try:
+                        success, payload = receiver.recv()
+                    except EOFError as exc:
+                        if aborted.is_set():
+                            raise ValueError("Consulta cancelada.") from exc
+                        raise ValueError("A consulta foi interrompida pelo motor.") from exc
+                    if aborted.is_set():
+                        raise ValueError("Consulta cancelada.")
+                    if not success:
+                        raise ValueError(payload)
+                    data = payload
+                    status = "ok"
+                finally:
+                    with LOCK:
+                        RUNNING.pop((workspace, run_id), None)
+                        if process.is_alive():
+                            process.terminate()
+                    process.join(2)
                     if process.is_alive():
-                        process.terminate()
-                process.join(2)
-                if process.is_alive():
-                    process.kill()
-                    process.join()
-                process.close()
-                receiver.close()
-        finally:
-            SLOTS.release()
+                        process.kill()
+                        process.join()
+                    process.close()
+                    receiver.close()
+            finally:
+                SLOTS.release()
+            if key:
+                write_cache(workspace, key, data)
     finally:
         duration = round(1000 * (time.monotonic() - start))
         with store.database() as db:
-            db.execute("INSERT OR IGNORE INTO activity VALUES (?,?,?,?,?,?,?,?,?)",
-                       (run_id, workspace, query, origin, store.now(), duration, status,
-                        data["returned_rows"] if data else 0, json.dumps(evidence)))
+            db.execute("""UPDATE activity SET duration_ms=?,status=?,returned_rows=?,evidence=?
+                        WHERE id=? AND workspace_id=?""",
+                       (duration, status, data["returned_rows"] if data else 0, json.dumps(evidence), run_id, workspace))
     return {**data, "sql": query, "id": run_id, "duration_ms": duration, "evidence": evidence}

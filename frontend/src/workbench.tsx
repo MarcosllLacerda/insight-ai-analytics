@@ -3,7 +3,7 @@ import { Activity, ArrowRight, BookOpen, ChartNoAxesCombined, CircleCheck, CodeX
 import { useRef, useState, type FormEvent } from 'react'
 import { api, csv, download, number, quote, type AIAnswer, type Artifact, type Result } from './api'
 import type { PageContext } from './main'
-import { chartSVG, reportExport } from './exports'
+import { chartSVG, reportExport, type ReportSection } from './exports'
 import { Semantics } from './inspections'
 import { Busy, Chart, DataTable, Empty, ErrorBox, Intro, Metric, Panel } from './ui'
 
@@ -13,6 +13,7 @@ export function Assistant({ctx}: {ctx:PageContext}) {
   const [error,setError]=useState<unknown>()
   const [busy,setBusy]=useState(false)
   const [selected,setSelected]=useState<AIAnswer>()
+  const [staleAnswer,setStaleAnswer]=useState(false)
   const [reportSaved,setReportSaved]=useState(false)
   const conversations=useQuery({queryKey:[ctx.base,'conversation'],queryFn:()=>api<Artifact<AIAnswer>[]>(ctx.base+'/artifacts/conversation')})
   const suggestions=['Quantos registros estão disponíveis?','Quais colunas contêm valores ausentes?',
@@ -21,7 +22,7 @@ export function Assistant({ctx}: {ctx:PageContext}) {
     event.preventDefault();setBusy(true);setError(undefined);setReportSaved(false)
     try {
       const answer=await api<AIAnswer>(ctx.base+'/ai','POST',{question,dataset_id:ctx.dataset?.id,consent})
-      setSelected(answer);setQuestion('');ctx.refresh()
+      setSelected(answer);setStaleAnswer(false);setQuestion('');ctx.refresh()
     } catch(err){setError(err)} finally {setBusy(false)}
   }
   async function report() {
@@ -30,7 +31,7 @@ export function Assistant({ctx}: {ctx:PageContext}) {
   }
   return <>
     <Intro icon={Sparkles} title="IA Analítica" text="Faça perguntas sobre o dataset e confira as consultas e evidências produzidas pelo motor." actions={<span className={`tag ${ctx.status?.configured?'tag-green':'tag-amber'}`}><span className="status-dot"/>{ctx.status?.configured?'Groq configurado':'Groq não configurado'}</span>}/>
-    <div className="assistant-layout"><Panel title="Histórico" detail="Perguntas neste workspace"><div className="simple-list">{conversations.data?.map(item=><button key={item.id} onClick={()=>{setSelected(item.data);setReportSaved(false)}}><History size={16}/><span>{item.title}</span></button>)}</div>
+    <div className="assistant-layout"><Panel title="Histórico" detail="Perguntas neste workspace"><div className="simple-list">{conversations.data?.map(item=><button key={item.id} onClick={()=>{setSelected(item.data);setStaleAnswer(item.source_status==='stale');setReportSaved(false)}}><History size={16}/><span>{item.title}</span></button>)}</div>
       {!conversations.data?.length&&<Empty title="Nenhuma conversa"/>}</Panel>
       <Panel title={ctx.dataset?.name || 'Novo levantamento'} detail="Contexto da análise">
         {!ctx.status?.configured&&<div className="info-box"><KeyRound size={17}/><span>O provedor Groq precisa de uma chave para responder perguntas em linguagem natural. As duas perguntas sugeridas podem ser calculadas localmente.</span><button className="text-button" onClick={()=>ctx.navigate('modelos')}>Ver provedor <ArrowRight size={14}/></button></div>}
@@ -38,11 +39,11 @@ export function Assistant({ctx}: {ctx:PageContext}) {
           {!selected&&<div className="suggestions">{suggestions.map(item=><button className="button secondary" key={item} onClick={()=>setQuestion(item)}>{item}</button>)}</div>}
           {selected&&<article className="answer stack"><div className="answer-question"><Sparkles size={17}/><strong>{selected.question}</strong></div>
             {selected.clarification_required?<p>Especifique a métrica ou a dimensão que deseja analisar.</p>:selected.result&&<>
-              <p>{selected.mode==='local'?'Resultado local':'Resultado calculado'} em {selected.dataset} · {number(selected.result.returned_rows)} linhas retornadas{selected.result.has_more?' (resultado parcial)':''}.</p>
+              <>{staleAnswer&&<p className="info-box">Evidência histórica. A fonte foi alterada ou removida.</p>}</><p>{selected.mode==='local'?'Resultado local':'Resultado calculado'} em {selected.dataset} · {number(selected.result.returned_rows)} linhas retornadas{selected.result.has_more?' (resultado parcial)':''}.</p>
               <DataTable result={selected.result}/>
               <details><summary>Evidências e SQL executado</summary><pre>{selected.result.sql}</pre><small className="mono">Execução: {selected.result.id}</small>
                 {selected.result.evidence?.datasets.map(item=><div className="tag-row" key={item.id}><span className="tag">{item.table} · v{item.version}</span><span className="tag mono">{item.hash.slice(0,16)}</span></div>)}</details>
-              <div className="inline-actions"><button className="button secondary" onClick={()=>ctx.openSQL(selected.result!.sql || '')}><CodeXml size={15}/> Abrir SQL Studio</button><button className="button secondary" onClick={()=>csv(selected.result!)}><Download size={15}/> Exportar</button><button className="button secondary" onClick={()=>void report()}><BookOpen size={15}/> Adicionar a relatório</button>{reportSaved&&<span role="status">Relatório salvo.</span>}</div>
+              <div className="inline-actions"><button className="button secondary" onClick={()=>ctx.openSQL(selected.result!.sql || '')}><CodeXml size={15}/> Abrir SQL Studio</button><button className="button secondary" onClick={()=>csv(selected.result!)}><Download size={15}/> Exportar</button><button className="button secondary" onClick={()=>void report()} disabled={staleAnswer}><BookOpen size={15}/> Adicionar a relatório</button>{reportSaved&&<span role="status">Relatório salvo.</span>}</div>
             </>}
           </article>}
           <form className="stack" onSubmit={submit}><label>Pergunta<textarea required minLength={3} maxLength={1000} value={question} onChange={event=>setQuestion(event.target.value)} placeholder="Ex.: Qual é a distribuição dos registros por categoria?"/></label>
@@ -121,12 +122,13 @@ export function Charts({ctx}: {ctx:PageContext}) {
   </>
 }
 
-type ReportSpec={description:string;sql:string;chart?:ChartSpec}
+type ReportSpec={description:string;sql:string;chart?:ChartSpec;sections?:ReportSection[]}
 export function Reports({ctx}: {ctx:PageContext}) {
   const reports=useQuery({queryKey:[ctx.base,'report'],queryFn:()=>api<Artifact<ReportSpec>[]>(ctx.base+'/artifacts/report')})
   const [selected,setSelected]=useState('')
   const [title,setTitle]=useState('')
   const [description,setDescription]=useState('')
+  const [sections,setSections]=useState<ReportSection[]>([])
   const [query,setQuery]=useState('')
   const [result,setResult]=useState<Result>()
   const [chart,setChart]=useState<ChartSpec>()
@@ -134,26 +136,41 @@ export function Reports({ctx}: {ctx:PageContext}) {
   const reportChart=useRef<HTMLDivElement>(null)
   const [error,setError]=useState<unknown>()
   const [busy,setBusy]=useState(false)
-  function load(item:Artifact<ReportSpec>) {setSelected(item.id);setTitle(item.title);setDescription(item.data.description);setQuery(item.data.sql);setChart(item.data.chart);setResult(undefined);setError(undefined)}
+  const staleReport = reports.data?.some(item=>item.id===selected && item.source_status==='stale')
+  function load(item:Artifact<ReportSpec>) {setSelected(item.id);setTitle(item.title);setDescription(item.data.description || '');setSections(item.data.sections || []);setQuery(item.data.sql || '');setChart(item.data.chart);setResult(undefined);setError(undefined)}
   async function save(event:FormEvent) {
     event.preventDefault();setError(undefined)
-    try {const item=await api<Artifact<ReportSpec>>(ctx.base+'/artifacts/report'+(selected?'/'+selected:''),selected?'PUT':'POST',{title,data:{description,sql:query,chart}});setSelected(item.id);ctx.refresh()}catch(err){setError(err)}
+    try {const item=await api<Artifact<ReportSpec>>(ctx.base+'/artifacts/report'+(selected?'/'+selected:''),selected?'PUT':'POST',{title,data:{description,sql:query,chart,sections}});setSelected(item.id);ctx.refresh()}catch(err){setError(err)}
   }
   async function run() {
     setError(undefined);setBusy(true)
     try {setResult(await api<Result>(ctx.base+'/sql','POST',{sql:query,limit:100}));ctx.refresh()}catch(err){setError(err)}finally{setBusy(false)}
   }
   return <>
-    <Intro icon={FileText} title="Relatórios" text="Organize análises, tabelas e evidências reproduzíveis no workspace." actions={<button className="button primary" onClick={()=>{setSelected('');setTitle('');setDescription('');setQuery('');setChart(undefined);setResult(undefined)}}><Plus size={16}/> Novo relatório</button>}/>
+    <Intro icon={FileText} title="Relatórios" text="Organize análises, tabelas e evidências reproduzíveis no workspace." actions={<button className="button primary" onClick={()=>{setSelected('');setTitle('');setDescription('');setSections([]);setQuery('');setChart(undefined);setResult(undefined)}}><Plus size={16}/> Novo relatório</button>}/>
     <div className="assistant-layout"><Panel title="Relatórios do workspace"><div className="simple-list">{reports.data?.map(item=><button key={item.id} onClick={()=>load(item)}><FileText size={16}/><span>{item.title}</span><ArrowRight size={14}/></button>)}</div>
       {!reports.data?.length&&<Empty title="Nenhum relatório"/>}</Panel>
       <Panel title={selected?'Editar relatório':'Criar relatório'}><form className="panel-body stack" onSubmit={save}>
         <label>Título<input required value={title} onChange={event=>setTitle(event.target.value)} placeholder="Título da análise"/></label>
         <label>Descrição<textarea value={description} onChange={event=>setDescription(event.target.value)} placeholder="Contexto e interpretação"/></label>
+        {sections.map((section,index)=><div className="stack" key={index}>
+          <label>{`Título da seção ${index+1}`}<input required maxLength={120} value={section.title}
+            onChange={event=>setSections(current=>current.map((item,i)=>i===index?{...item,title:event.target.value}:item))}/></label>
+          <label>Texto da seção<textarea maxLength={2400} value={section.body}
+            onChange={event=>setSections(current=>current.map((item,i)=>i===index?{...item,body:event.target.value}:item))}/></label>
+          <div className="inline-actions">
+            <button type="button" className="button secondary" disabled={index===0} onClick={()=>{
+              setSections(current=>{const next=[...current];[next[index-1],next[index]]=[next[index],next[index-1]];return next})
+            }}>Mover seção para cima</button>
+            <button type="button" className="text-button" onClick={()=>setSections(current=>current.filter((_,i)=>i!==index))}>Remover seção</button>
+          </div>
+        </div>)}
+        <div><button type="button" className="button secondary" disabled={sections.length>=12} onClick={()=>setSections(current=>[...current,{title:'', body:''}])}><Plus size={15}/> Adicionar seção</button></div>
+        {staleReport&&<p className="info-box">A fonte deste relatório foi alterada ou removida. Revise a consulta e salve o relatório para vincular as fontes atuais.</p>}
         <label>Consulta SQL<textarea className="mono" value={query} onChange={event=>{setQuery(event.target.value);setResult(undefined)}} placeholder="SELECT …"/></label>
-        <div className="inline-actions"><button className="button primary">Salvar relatório</button><button type="button" className="button secondary" disabled={!query.trim()||busy} onClick={()=>void run()}><RefreshCw size={15}/>{busy?'Calculando…':'Calcular evidências'}</button>
+        <div className="inline-actions"><button className="button primary">Salvar relatório</button><button type="button" className="button secondary" disabled={!query.trim()||busy||staleReport} onClick={()=>void run()}><RefreshCw size={15}/>{busy?'Calculando…':'Calcular evidências'}</button>
           <label className="sr-only" htmlFor="report-format">Formato de exportação</label><select id="report-format" value={exportFormat} onChange={event=>setExportFormat(event.target.value)}><option value="html">HTML</option><option value="md">Markdown</option><option value="pdf">PDF (imprimir)</option><option value="csv" disabled={!result}>CSV</option><option value="json">JSON</option></select>
-          <button type="button" className="button secondary" disabled={!title} onClick={()=>reportExport(exportFormat,title,description,query,result,chartSVG(reportChart.current))}><Download size={15}/> Exportar</button></div>
+          <button type="button" className="button secondary" disabled={!title} onClick={()=>reportExport(exportFormat,title,description,query,result,chartSVG(reportChart.current),sections)}><Download size={15}/> Exportar</button></div>
         <ErrorBox error={error || reports.error}/>
       </form></Panel></div>
       {result&&<Panel title="Evidências do relatório" detail={`Execução ${result.id} · ${number(result.returned_rows)} linhas retornadas`}>
@@ -170,7 +187,7 @@ export function Models({ctx}: {ctx:PageContext}) {
         <div className="info-box"><KeyRound size={17}/> Configure GROQ_API_KEY no ambiente para ativar Text-to-SQL. O modo local funciona sem credenciais.</div>}
         <div><button className="button secondary" onClick={()=>ctx.navigate('ia')}><Sparkles size={15}/> Abrir IA Analítica</button></div></div>
     </Panel>
-    <div className="metrics-grid"><Metric icon={Activity} title="Tokens contabilizados" value={number(status?.tokens_today)} hint="Hoje, no workspace"/><Metric icon={Fingerprint} title="Limite de tokens" value={number(status?.daily_limit)} hint="Diário · configuração local" tone="blue"/><Metric icon={Cpu} title="Solicitações" value={number(status?.requests_today)} hint={`${number(status?.errors_today)} erros hoje`} tone="green"/><Metric icon={Database} title="Reuso de planos" value={number(status?.cache_hits)} hint="Acertos de cache hoje" tone="amber"/></div>
-    <Panel title="Observabilidade" detail="Métricas registradas pelo aplicativo"><div className="panel-body stack"><p>Última latência registrada: {status?.last_latency_ms == null ? 'sem medição' : `${number(status.last_latency_ms)} ms`}.</p><p>A disponibilidade real do provedor é verificada ao executar uma solicitação autorizada.</p></div></Panel>
+    <div className="metrics-grid"><Metric icon={Activity} title="Tokens contabilizados" value={number(status?.tokens_today)} hint="Hoje, no workspace"/><Metric icon={Fingerprint} title="Limite de tokens" value={number(status?.daily_limit)} hint="Diário · compartilhado pela instância" tone="blue"/><Metric icon={Cpu} title="Solicitações" value={number(status?.requests_today)} hint={`${number(status?.errors_today)} erros hoje`} tone="green"/><Metric icon={Database} title="Reuso de planos" value={number(status?.cache_hits)} hint="Acertos de cache hoje" tone="amber"/></div>
+    <Panel title="Observabilidade" detail="Métricas registradas pelo aplicativo"><div className="panel-body stack"><p>Última latência registrada: {status?.last_latency_ms == null ? 'sem medição' : `${number(status.last_latency_ms)} ms`}.</p><p>Limite diário de chamadas da instância · {number(status?.daily_request_limit)}.</p><p>A disponibilidade real do provedor é verificada ao executar uma solicitação autorizada.</p></div></Panel>
   </>
 }

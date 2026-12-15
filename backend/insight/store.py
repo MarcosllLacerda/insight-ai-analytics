@@ -63,6 +63,24 @@ def init():
                 kind TEXT NOT NULL, title TEXT NOT NULL, data TEXT NOT NULL, created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS artifact_lookup ON artifacts(workspace_id, kind, created_at);
+            CREATE TABLE IF NOT EXISTS import_jobs (
+                id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                run_id TEXT NOT NULL, stage TEXT NOT NULL, options TEXT NOT NULL,
+                files TEXT NOT NULL DEFAULT '[]', results TEXT NOT NULL DEFAULT '[]',
+                total INTEGER NOT NULL, filename TEXT NOT NULL DEFAULT '', cancel_requested INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(workspace_id, run_id)
+            );
+            CREATE INDEX IF NOT EXISTS import_jobs_workspace ON import_jobs(workspace_id, created_at);
+            CREATE TABLE IF NOT EXISTS dataset_originals (
+                id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL REFERENCES datasets(id) ON DELETE CASCADE,
+                filename TEXT NOT NULL, hash TEXT NOT NULL, bytes INTEGER NOT NULL,
+                created_at TEXT NOT NULL, UNIQUE(dataset_id, hash)
+            );
+            CREATE TABLE IF NOT EXISTS sql_cache (
+                workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                cache_key TEXT NOT NULL, result TEXT NOT NULL, expires_at REAL NOT NULL,
+                PRIMARY KEY(workspace_id, cache_key)
+            );
             CREATE TABLE IF NOT EXISTS activity (
                 id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
                 sql TEXT NOT NULL, origin TEXT NOT NULL, created_at TEXT NOT NULL, duration_ms INTEGER NOT NULL,
@@ -123,42 +141,53 @@ def save_frame(workspace_id, name, table_name, frame, source, synthetic=False, l
         with database() as connection:
             connection.execute("BEGIN IMMEDIATE")
             return save_frame(workspace_id, name, table_name, frame, source, synthetic, lineage, connection)
-    dataset_id = identifier()
+    scratch = ROOT / "parquet" / f"{identifier()}.tmp"
+    scratch.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        frame.write_parquet(scratch)
+        return save_prepared(db, workspace_id, name, table_name, scratch, frame.schema, frame.height,
+                             source, synthetic, lineage)
+    finally:
+        scratch.unlink(missing_ok=True)
+
+
+def save_prepared(db, workspace_id, name, table_name, prepared, schema, rows, source, synthetic=False, lineage=None, dataset_id=None):
+    with prepared.open("rb") as handle:
+        file_hash = hashlib.file_digest(handle, "sha256").hexdigest()
+    if not lineage:
+        existing = db.execute(
+            "SELECT * FROM datasets WHERE workspace_id=? AND hash=?", (workspace_id, file_hash)
+        ).fetchone()
+        if existing:
+            return plain(existing)
+    dataset_id = dataset_id or identifier()
+    digest = hashlib.sha256(f"{file_hash}:{dataset_id}".encode()).hexdigest() if lineage else file_hash
+    proposed = slug(table_name)
+    normalized = proposed if not proposed[0].isdigit() else "data_" + proposed
+    counter = 1
+    candidate = normalized
+    while db.execute("SELECT 1 FROM datasets WHERE workspace_id=? AND table_name=?",
+                     (workspace_id, candidate)).fetchone():
+        counter += 1
+        candidate = f"{normalized}_{counter}"
+    sensitive_names = re.compile(
+        r"(?:email|e_mail|telefone|phone|password|secret|api_key|cpf|cnpj|address|endere[cç]o|card_number)"
+    )
+    columns = [
+        {"name": col, "type": str(dtype), "potentially_sensitive": bool(sensitive_names.search(col.casefold())),
+         "role": "identifier" if col == "id" or col.endswith("_id") else
+                 "temporal" if dtype in (pl.Date, pl.Datetime) else
+                 "numeric" if dtype.is_numeric() else "categorical"}
+        for col, dtype in schema.items()
+    ]
+    record = (dataset_id, workspace_id, name, candidate, source, int(synthetic),
+              lineage["source_version"] + 1 if lineage else 1, rows,
+              json.dumps(columns), prepared.stat().st_size, digest, now(),
+              json.dumps(lineage) if lineage else None)
     target = path(dataset_id)
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(".tmp")
+    prepared.replace(target)
     try:
-        frame.write_parquet(tmp)
-        with tmp.open("rb") as handle:
-            file_hash = hashlib.file_digest(handle, "sha256").hexdigest()
-        if not lineage:
-            existing = db.execute(
-                "SELECT * FROM datasets WHERE workspace_id=? AND hash=?", (workspace_id, file_hash)
-            ).fetchone()
-            if existing:
-                return plain(existing)
-        digest = hashlib.sha256(f"{file_hash}:{dataset_id}".encode()).hexdigest() if lineage else file_hash
-        proposed = slug(table_name)
-        normalized = proposed if not proposed[0].isdigit() else "data_" + proposed
-        counter = 1
-        candidate = normalized
-        while db.execute("SELECT 1 FROM datasets WHERE workspace_id=? AND table_name=?",
-                         (workspace_id, candidate)).fetchone():
-            counter += 1
-            candidate = f"{normalized}_{counter}"
-        sensitive_names = re.compile(r"(?:email|e_mail|telefone|phone|password|secret|api_key|cpf|cnpj|address|endere[cç]o|card_number)")
-        schema = [
-            {"name": col, "type": str(dtype), "potentially_sensitive": bool(sensitive_names.search(col.casefold())),
-             "role": "identifier" if col == "id" or col.endswith("_id") else
-                     "temporal" if dtype in (pl.Date, pl.Datetime) else
-                     "numeric" if dtype.is_numeric() else "categorical"}
-            for col, dtype in frame.schema.items()
-        ]
-        record = (dataset_id, workspace_id, name, candidate, source, int(synthetic),
-                  lineage["source_version"] + 1 if lineage else 1, frame.height,
-                  json.dumps(schema), tmp.stat().st_size, digest, now(),
-                  json.dumps(lineage) if lineage else None)
-        tmp.replace(target)
         db.execute("""INSERT INTO datasets
             (id,workspace_id,name,table_name,source,synthetic,version,rows,schema,bytes,hash,created_at,lineage)
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""", record)
@@ -166,8 +195,19 @@ def save_frame(workspace_id, name, table_name, frame, source, synthetic=False, l
     except BaseException:
         target.unlink(missing_ok=True)
         raise
-    finally:
-        tmp.unlink(missing_ok=True)
+
+
+def original_path(original_id):
+    return ROOT / "originals" / original_id
+
+
+def originals(workspace_id, dataset_id):
+    with database() as db:
+        return [dict(row) for row in db.execute("""
+            SELECT o.* FROM dataset_originals o JOIN datasets d ON d.id=o.dataset_id
+            WHERE d.workspace_id=? AND d.id=? ORDER BY o.created_at DESC, o.id
+        """, (workspace_id, dataset_id))]
+
 
 
 def add_artifact(workspace_id, kind, title, data, db=None):

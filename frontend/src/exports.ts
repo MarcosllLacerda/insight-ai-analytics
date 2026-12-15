@@ -13,12 +13,14 @@ export function chartSVG(container: HTMLElement | null) {
   return new XMLSerializer().serializeToString(clone)
 }
 
-export function reportExport(format: string, title: string, description: string, sql: string, result?: Result, visual = '') {
+export type ReportSection = { title: string; body: string }
+
+export function reportExport(format: string, title: string, description: string, sql: string, result?: Result, visual = '', sections: ReportSection[] = []) {
   const date = new Date().toISOString()
   const id = result?.id || 'Pendente de execução'
   if (format === 'csv' && result) {csv(result, 'relatorio.csv'); return}
   if (format === 'json') {
-    download('relatorio.json', JSON.stringify({title, description, date, sql, result}, null, 2), 'application/json')
+    download('relatorio.json', JSON.stringify({title, description, sections, date, sql, result}, null, 2), 'application/json')
     return
   }
   if (format === 'md') {
@@ -27,17 +29,19 @@ export function reportExport(format: string, title: string, description: string,
       '| ' + result.columns.map(()=>'---').join(' | ') + ' |',
       ...result.rows.map(row=>'| '+row.map(escapeMd).join(' | ')+' |'),
     ] : []
+    const narrative = sections.flatMap(section => [`## ${section.title.replace(/[\r\n]+/g,' ')}`, section.body])
     const references = result?.evidence?.datasets.map(item=>`- ${item.table} v${item.version} · \`${item.hash}\``) || []
-    download('relatorio.md', [`# ${title}`,description,`Gerado em ${date}`,`Execução · ${id}`,
+    download('relatorio.md', [`# ${title}`,description,...narrative,`Gerado em ${date}`,`Execução · ${id}`,
       '~~~sql\n'+sql+'\n~~~',...rows,...references].join('\n\n').replace(/\|\n\n\|/g,'|\n|'), 'text/markdown;charset=utf-8')
     return
   }
   const header = result?.columns.map(value=>'<th>'+escapeHtml(value)+'</th>').join('') || ''
   const rows = result?.rows.map(row=>'<tr>'+row.map(value=>'<td>'+escapeHtml(value)+'</td>').join('')+'</tr>').join('') || ''
   const evidence = result?.evidence?.datasets.map(item=>`<li>${escapeHtml(item.table)} v${item.version} · <code>${escapeHtml(item.hash)}</code></li>`).join('') || ''
+  const narrative = sections.map(section => `<section><h2>${escapeHtml(section.title)}</h2><p style="white-space:pre-wrap">${escapeHtml(section.body)}</p></section>`).join('')
   const html = `<!doctype html><html lang="pt-BR"><meta charset="utf-8"><title>${escapeHtml(title)}</title>
     <style>body{font:14px system-ui;margin:36px;color:#172037}table{border-collapse:collapse;width:100%}td,th{padding:7px;border:1px solid #ccd3df;text-align:left}pre{white-space:pre-wrap;background:#eee;padding:12px}svg{max-width:100%}code{overflow-wrap:anywhere}</style>
-    <h1>${escapeHtml(title)}</h1><p>${escapeHtml(description)}</p><p>Gerado em ${date} · execução ${escapeHtml(id)}</p>
+    <h1>${escapeHtml(title)}</h1><p>${escapeHtml(description)}</p>${narrative}<p>Gerado em ${date} · execução ${escapeHtml(id)}</p>
     <pre>${escapeHtml(sql)}</pre>${result ? '<table><thead><tr>'+header+'</tr></thead><tbody>'+rows+'</tbody></table>' : ''}${visual}<ul>${evidence}</ul></html>`
   if (format === 'pdf') {
     const frame = document.createElement('iframe')

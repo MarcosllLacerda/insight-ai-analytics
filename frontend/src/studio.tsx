@@ -28,6 +28,7 @@ export default function Studio({ctx}: {ctx:PageContext}) {
   const [tabs,setTabs]=useState<EditorTab[]>([{id:'initial',name:'Consulta 1',text:initial}])
   const [active,setActive]=useState('initial')
   const [result,setResult]=useState<Result>()
+  const [useCache,setUseCache]=useState(false)
   const [running,setRunning]=useState('')
   const [error,setError]=useState<unknown>()
   const [savedName,setSavedName]=useState('')
@@ -51,7 +52,7 @@ export default function Studio({ctx}: {ctx:PageContext}) {
     setError(undefined);setNotice('')
     const id=crypto.randomUUID()
     setRunning(id)
-    try {const output=await api<Result>(ctx.base+'/sql','POST',{sql:query,id,limit:50,offset});setResult(output)}
+    try {const output=await api<Result>(ctx.base+'/sql','POST',{sql:query,id,limit:50,offset,use_cache:useCache});setResult(output)}
     catch(err){setError(err);setResult(undefined)}
     finally{setRunning('');ctx.refresh()}
   }
@@ -89,15 +90,15 @@ export default function Studio({ctx}: {ctx:PageContext}) {
           }}
           options={{minimap:{enabled:false},padding:{top:16},fontSize:14,scrollBeyondLastLine:false,wordWrap:'on',automaticLayout:true,accessibilitySupport:'on',ariaLabel:'Editor SQL'}}/>
         <div className="editor-controls"><div className="inline-actions"><button className="button primary" disabled={!!running} onClick={()=>void run()}><Play size={15}/>{running?'Executando…':'Executar consulta'}</button>{running&&<button className="button secondary" onClick={()=>void cancel()}><Square size={14}/> Cancelar</button>}
-          <button className="button secondary" onClick={()=>change(formatSQL(activeTab.text))}><WandSparkles size={14}/> Formatar</button><button className="button secondary" onClick={()=>add(demoSQL)}>Consulta de exemplo</button></div><kbd>Ctrl Enter</kbd></div>
+          <button className="button secondary" onClick={()=>change(formatSQL(activeTab.text))}><WandSparkles size={14}/> Formatar</button><button className="button secondary" onClick={()=>add(demoSQL)}>Consulta de exemplo</button></div><kbd>Ctrl Enter</kbd></div><div className="panel-body"><label className="checkbox"><input type="checkbox" checked={useCache} onChange={event=>setUseCache(event.target.checked)}/> Reutilizar resultados elegíveis por até cinco minutos</label></div>
       </Panel>
       <Panel title="Consultas" className="studio-history"><div className="tabs"><button className={side==='history'?'selected':''} onClick={()=>setSide('history')}>Histórico</button><button className={side==='saved'?'selected':''} onClick={()=>setSide('saved')}>Salvas</button></div>
-        <div className="simple-list">{(side==='history'?ctx.history.map(item=>({id:item.id,title:item.sql,sql:item.sql,detail:`${item.status === 'ok' ? item.duration_ms+' ms' : 'Falhou'} · ${item.origin}`})):(saved.data||[]).map(item=>({id:item.id,title:item.title,sql:item.data.sql,detail:'Consulta salva'}))).slice(0,8).map(item=><button key={item.id} onClick={()=>add(item.sql)}><Clock3 size={14}/><span><b>{item.title}</b><small>{item.detail}</small></span></button>)}</div>
+        <div className="simple-list">{(side==='history'?ctx.history.map(item=>({id:item.id,title:item.sql,sql:item.sql,detail:`${item.status === 'ok' ? item.duration_ms+' ms' : 'Falhou'} · ${item.origin}`})):(saved.data||[]).map(item=>({id:item.id,title:item.title,sql:item.data.sql,detail:item.source_status==='stale'?'Fonte alterada ou removida':'Consulta salva'}))).slice(0,8).map(item=><button key={item.id} onClick={()=>add(item.sql)}><Clock3 size={14}/><span><b>{item.title}</b><small>{item.detail}</small></span></button>)}</div>
         {!(side==='history'?ctx.history.length:saved.data?.length)&&<Empty title="Nenhuma consulta"/>}
         <div className="save-query"><input aria-label="Nome da consulta" placeholder="Nome da consulta" value={savedName} maxLength={100} onChange={event=>setSavedName(event.target.value)}/><button className="button secondary" onClick={()=>void save()}><Bookmark size={14}/> Salvar</button></div>
       </Panel>
     </div>
-    <Panel title="Resultados" detail={result?`${number(result.returned_rows)} retornados · ${number(result.duration_ms)} ms`:'A saída da consulta aparece aqui.'} actions={result&&<button className="button secondary" onClick={()=>csv(result)}><Download size={15}/> Exportar CSV</button>}>
+    <Panel title="Resultados" detail={result?`${number(result.returned_rows)} retornados · ${number(result.duration_ms)} ms${result.evidence?.cache_hit?' · cache':''}`:'A saída da consulta aparece aqui.'} actions={result&&<button className="button secondary" onClick={()=>csv(result)}><Download size={15}/> Exportar CSV</button>}>
       <ErrorBox error={error}/>{notice&&<p role="status" className="panel-body">{notice}</p>}
       {result?<><DataTable result={result}/><div className="pagination"><button className="button secondary" aria-label="Página anterior" disabled={!result.offset||!!running} onClick={()=>void run((result.offset||0)-50,result.sql)}><ArrowLeft size={15}/></button>
         <span>Página {Math.floor((result.offset||0)/50)+1}</span><button className="button secondary" aria-label="Próxima página" disabled={!result.has_more||!!running} onClick={()=>void run((result.offset||0)+50,result.sql)}><ArrowRight size={15}/></button></div></> : running?<Busy/>:!error&&<div className="muted-pane"><Table2 size={20}/> Execute uma consulta para ver as linhas retornadas.</div>}

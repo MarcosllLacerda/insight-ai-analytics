@@ -1,8 +1,8 @@
 export type Value = string | number | boolean | null | object
 export type Result = {
-  columns: string[]; rows: Value[][]; total?: number; has_more?: boolean; offset?: number
+  columns: string[]; rows: Value[][]; masked_columns?: string[]; total?: number; has_more?: boolean; offset?: number
   returned_rows?: number; duration_ms?: number; id?: string; sql?: string
-  evidence?: { datasets: { id: string; table: string; version: number; hash: string }[] }
+  evidence?: { cache_hit?: boolean; datasets: { id: string; table: string; version: number; hash: string }[] }
 }
 export type Column = { name: string; type: string; role: string; potentially_sensitive?: boolean }
 export type Dataset = {
@@ -11,7 +11,7 @@ export type Dataset = {
   created_at: string; lineage?: { source_id: string; source_version: number; operations: unknown[] }
 }
 export type Preferences = {
-  number_format?: string; date_format?: string; chart_color?: string; ai_cache?: boolean
+  number_format?: string; date_format?: string; chart_color?: string; ai_cache?: boolean; mask_previews?: boolean
   restricted_columns?: string[]
 }
 export type Workspace = { id: string; name: string; description: string; preferences: Preferences }
@@ -29,14 +29,21 @@ export type ProfileColumn = Column & {
   stats?: Record<string, Value>; histogram?: { bin: string; count: number }[]
 }
 export type History = { id: string; sql: string; origin: string; duration_ms: number; status: string; created_at: string; returned_rows: number }
-export type Artifact<T = Record<string, unknown>> = { id: string; title: string; created_at: string; data: T }
+export type Artifact<T = Record<string, unknown>> = { id: string; title: string; created_at: string; data: T; source_status?: 'stale' | 'current' | 'untracked' }
 export type AIStatus = {
-  configured: boolean; model: string; tokens_today: number; daily_limit: number; requests_today: number
+  configured: boolean; model: string; tokens_today: number; daily_limit: number; requests_today: number; daily_request_limit?: number
   cache_hits: number; errors_today: number; last_latency_ms?: number
 }
 export type AIAnswer = { question: string; dataset: string; result?: Result; clarification_required: boolean; tokens?: number; mode?: string }
 export type ImportResult = { filename: string; accepted: number; rejected: number | null; transformed?: number; error?: string
   schema?: Record<string, string>; sample?: Record<string, Value>[]; dataset?: Dataset }
+
+export type ImportJob = {
+  run_id: string; stage: string; total: number; completed: number; filename: string
+  preview: boolean; cancel_requested: boolean; updated_at: string; results?: ImportResult[]
+}
+export type Original = {id: string; filename: string; hash: string; bytes: number}
+export const importFinished = (stage: string) => ['completed', 'cancelled', 'failed'].includes(stage)
 
 export async function api<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
   const form = body instanceof FormData

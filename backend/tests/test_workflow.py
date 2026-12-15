@@ -282,17 +282,17 @@ def test_import_cancels_before_publishing_in_progress_file(client, monkeypatch):
     from threading import Event
     from uuid import uuid4
 
-    from insight import analytics
+    from insight import ingestion
 
     parsing, resume = Event(), Event()
-    parser = analytics.parse_file
+    parser = ingestion.prepare
 
     def wait_for_cancel(*args):
         parsing.set()
         assert resume.wait(5)
         return parser(*args)
 
-    monkeypatch.setattr(analytics, "parse_file", wait_for_cancel)
+    monkeypatch.setattr(ingestion, "prepare", wait_for_cancel)
     run_id = uuid4().hex
     base = DEMO + "/datasets/import"
     with ThreadPoolExecutor(max_workers=1) as threads:
@@ -308,3 +308,213 @@ def test_import_cancels_before_publishing_in_progress_file(client, monkeypatch):
         assert active.result(timeout=5).json()[0]["cancelled"] is True
     names = {item["table_name"] for item in client.get(DEMO+"/datasets").json()}
     assert "cancel_me" not in names
+
+
+def test_streamed_csv_validates_entire_file_and_preserves_identifiers(client, monkeypatch):
+    from insight import ingestion
+
+    monkeypatch.setattr(ingestion, "BATCH_ROWS", 2)
+    path = DEMO + "/datasets/import"
+    content = b'code,quantity,note,recorded_at\n1,1,"duas\nlinhas",2025-01-01T12:00:00\n2,2,test,2025-01-02 12:00:00\n003,3.5,last,2025-01-03T12:00:00.123\n'
+    item = client.post(path, files={"files": ("batches.csv", content)}).json()[0]
+    assert item["accepted"] == 3, item
+    assert item["schema"]["code"] == "String"
+    assert item["schema"]["quantity"] == "Float64"
+    assert item["schema"]["recorded_at"].startswith("Datetime")
+    assert item["sample"][2]["code"] == "003"
+    dataset_path = DEMO + "/datasets/" + item["dataset"]["id"] + "/preview"
+    assert client.get(dataset_path).json()["rows"][-1][:2] == ["003", 3.5]
+
+    late_error = b"a,b\n1,2\n3,4\n5,6\n7,8,9\n"
+    rejected = client.post(path, files={"files": ("late-error.csv", late_error)}).json()[0]
+    assert rejected["accepted"] == 0 and "Linha 5" in rejected["error"]
+    assert not client.get(DEMO+"/datasets?search=late_error").json()
+
+
+def test_persistent_import_resumes_remaining_files(tmp_path, monkeypatch):
+    import hashlib
+    from time import monotonic, sleep
+
+    from insight import imports
+
+    monkeypatch.setattr(store, "ROOT", tmp_path)
+    store.init()
+    options = {"preview":False, "retain_original":True, "delimiter":None, "encoding":"utf-8",
+               "sheet":None, "header":True, "types":None}
+    job, created = imports.reserve("demo", "resume-import-test", 2, options)
+    assert created
+    base = imports.folder(job["id"])
+    base.mkdir(parents=True)
+    payload = b"counter\n71\n72\n"
+    (base / "1.upload").write_bytes(payload)
+    items = [{"name":"completed.csv","file":"0.upload"},
+             {"name":"remaining.csv","file":"1.upload","bytes":len(payload),"hash":hashlib.sha256(payload).hexdigest()}]
+    imports.queue(job["id"], items)
+    with store.database() as db:
+        db.execute("UPDATE import_jobs SET stage='saving',results=? WHERE id=?",
+                   (json.dumps([{"filename":"completed.csv","accepted":1}]), job["id"]))
+    with TestClient(app) as recovered:
+        url = DEMO + "/datasets/import/resume-import-test/status"
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            status = recovered.get(url).json()
+            if status["stage"] in imports.TERMINAL:
+                break
+            sleep(.02)
+        assert status["stage"] == "completed", status
+        assert [item["accepted"] for item in status["results"]] == [1, 2]
+        dataset = status["results"][1]["dataset"]
+        originals = DEMO + "/datasets/" + dataset["id"] + "/originals"
+        original = recovered.get(originals).json()[0]
+        assert recovered.get(originals+"/"+original["id"]).content == payload
+        assert recovered.get(DEMO+"/imports").json()[0]["completed"] == 2
+    with TestClient(app) as reopened:
+        current = reopened.get(url).json()
+        assert current["results"][1]["dataset"]["id"] == dataset["id"]
+        assert len(reopened.get(DEMO+"/datasets?search=remaining").json()) == 1
+
+
+def test_original_retention_and_jobs_are_workspace_scoped(client):
+    from time import monotonic, sleep
+
+    workspace = client.post("/api/workspaces", json={"name":"Originais"}).json()["id"]
+    base = "/api/workspaces/"+workspace
+    payload = b"private_value\n111\n"
+    upload = client.post(base+"/datasets/import",
+                         files={"files":("../retained.csv", payload)},
+                         data={"run_id":"scoped-original-test","background":True,"retain_original":True})
+    assert upload.status_code == 202
+    status_path = "/datasets/import/scoped-original-test/status"
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        status = client.get(base+status_path).json()
+        if status["stage"] in {"completed","failed","cancelled"}:
+            break
+        sleep(.02)
+    assert status["stage"] == "completed", status
+    assert client.get(DEMO+status_path).json() == {"stage":"unavailable"}
+    assert client.post(DEMO+"/datasets/import/scoped-original-test/cancel").json() == {"cancelled":False}
+    dataset = status["results"][0]["dataset"]
+    original_route = f'/datasets/{dataset["id"]}/originals'
+    original = client.get(base+original_route).json()[0]
+    assert original["filename"] == "retained.csv"
+    single = original_route + "/" + original["id"]
+    assert client.get(DEMO+single).status_code == 404
+    assert client.delete(DEMO+single).status_code == 404
+    assert client.get(base+single).content == payload
+    assert client.delete(base+single).status_code == 200
+    assert client.get(base+original_route).json() == []
+    assert client.get(base+f'/datasets/{dataset["id"]}/preview').json()["rows"] == [[111]]
+
+
+@pytest.mark.parametrize("filename", ["batch.json", "batch.jsonl"])
+def test_streamed_json_merges_columns_across_batches(client, monkeypatch, filename):
+    from insight import ingestion
+
+    monkeypatch.setattr(ingestion, "BATCH_ROWS", 1)
+    rows = [{}, {"value":1}, {"value":2.5,"later":"acrescentado"}]
+    payload = json.dumps(rows) if filename.endswith(".json") else "\n".join(json.dumps(row) for row in rows)
+    result = client.post(DEMO+"/datasets/import", files={"files":(filename,payload)}).json()[0]
+    assert result["accepted"] == 3, result
+    assert result["sample"] == [
+        {"value":None,"later":None}, {"value":1,"later":None}, {"value":2.5,"later":"acrescentado"},
+    ]
+
+
+def test_semantic_relationship_metric_and_quality(client):
+    def upload(name, content):
+        return client.post(DEMO+"/datasets/import", files={"files":(name,content)}).json()[0]["dataset"]
+
+    child = upload("tickets.csv", "account_id,total,state\n1,2.5,OK\n1,4,invalid\n2,3,OK\n,9,\n")
+    parent = upload("accounts.csv", "id,label\n1,A\n2,B\n")
+    missing = upload("missing-accounts.csv", "id,label\n1,A\n")
+    dataset_url = f'{DEMO}/datasets/{child["id"]}'
+    body = {"child_id":child["id"],"child_column":"account_id","parent_id":parent["id"],"parent_column":"id"}
+    candidates = client.get(dataset_url+"/relationships?suggest=true").json()
+    assert body in candidates["suggestions"], candidates
+    relation = client.post(DEMO+"/relationships", json=body).json()
+    assert relation["data"]["non_null_rows"] == 3 and relation["data"]["null_rows"] == 1
+    assert client.post(DEMO+"/relationships", json=body).json()["id"] == relation["id"]
+    scoped = store.datasets("demo")
+    selected, edges = ai.context_relationships("demo", child, "Totais por accounts", scoped, set())
+    assert set(selected) == {"tickets", "accounts"}
+    assert edges == [["tickets.account_id", "accounts.id"]]
+    assert ai.context_relationships("demo", child, "Totais por accounts", scoped, {"account_id"})[1] == []
+    assert client.post(DEMO+"/relationships", json={**body,"parent_id":missing["id"]}).status_code == 400
+    assert not client.get(dataset_url+"/relationships?suggest=true").json()["suggestions"] == candidates["suggestions"]
+
+    rule = {"dataset_id":child["id"],"column":"state","rule":"allowed_values","values":["OK"]}
+    assert client.post(DEMO+"/artifacts/rule",json={"title":"Estados permitidos","data":rule}).status_code == 201
+    check = client.get(dataset_url+"/quality").json()[0]
+    assert check["evaluated"] == 3 and check["violations"] == 1
+    assert client.post(DEMO+"/artifacts/rule",json={"title":"Padrão","data":{
+        "dataset_id":child["id"],"column":"state","rule":"pattern","pattern":"["}}).status_code == 400
+    metric = client.post(DEMO+"/artifacts/metric",json={"title":"Total","data":{
+        "dataset_id":child["id"],"definition":"Soma das observações","calculation":{"aggregation":"sum","column":"total"},
+    }}).json()
+    measure = client.post(f'{DEMO}/metrics/{metric["id"]}/execute').json()
+    assert measure["rows"] == [[18.5]]
+    assert measure["evidence"]["datasets"][0]["hash"] == child["hash"]
+
+
+def test_sql_cache_pages_versions_and_historical_artifacts(client):
+    def post_sql(base, query, **options):
+        response = client.post(base + "/sql", json={"sql":query, "use_cache":True, **options})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    query = "SELECT COUNT(*) FROM retail_sales"
+    cold = post_sql(DEMO, query)
+    warm = post_sql(DEMO, query)
+    assert not cold["evidence"]["cache_hit"] and warm["evidence"]["cache_hit"]
+    assert warm["id"] != cold["id"] and warm["rows"] == cold["rows"]
+    volatile_sql = "SELECT CURRENT_TIMESTAMP, order_id FROM retail_sales ORDER BY order_id"
+    for _ in range(2):
+        assert not post_sql(DEMO, volatile_sql, limit=2)["evidence"]["cache_hit"]
+
+    other = client.post("/api/workspaces",json={"name":"Outro workspace"}).json()["id"]
+    base = f"/api/workspaces/{other}"
+    uploaded = client.post(base+"/datasets/import", files={"files":("retail_sales.csv",b"id\n1\n2\n3\n")}).json()[0]["dataset"]
+    assert post_sql(base,query)["rows"] == [[3]]
+    ordered = "SELECT id FROM retail_sales ORDER BY id"
+    assert post_sql(base,ordered,limit=1,offset=0)["rows"] == [[1]]
+    second_page = post_sql(base,ordered,limit=1,offset=1)
+    assert second_page["rows"] == [[2]] and not second_page["evidence"]["cache_hit"]
+    assert post_sql(base,ordered,limit=1,offset=1)["evidence"]["cache_hit"]
+    report = client.post(base+"/artifacts/report",json={"title":"Histórico","data":{"sql":query}})
+    assert report.status_code == 201
+    assert client.get(base+"/artifacts/report").json()[0]["source_status"] == "current"
+    assert client.delete(base+f'/datasets/{uploaded["id"]}').status_code == 200
+    assert client.get(base+"/artifacts/report").json()[0]["source_status"] == "stale"
+    client.post(base+"/datasets/import", files={"files":("retail_sales.csv",b"id\n17\n")})
+    replacement = post_sql(base,query)
+    assert replacement["rows"] == [[1]] and not replacement["evidence"]["cache_hit"]
+    assert client.get(base+"/artifacts/report").json()[0]["source_status"] == "stale"
+
+
+def test_preview_masking_excludes_sensitive_values_from_search_and_sort(client):
+    files = {"files":("contact.csv", b"email,public_name\nprivate@example.test,visivel\n")}
+    item = client.post(DEMO+"/datasets/import", files=files).json()[0]
+    path = DEMO + "/datasets/" + item["dataset"]["id"] + "/preview"
+    assert client.get(path).json()["rows"] == [["private@example.test","visivel"]]
+    assert client.put(DEMO+"/preferences", json={"mask_previews":True}).status_code == 200
+    masked = client.get(path).json()
+    assert masked["rows"] == [["•••","visivel"]] and masked["masked_columns"] == ["email"]
+    assert client.get(path, params={"search":"private@example.test"}).json()["rows"] == []
+    assert client.get(path, params={"search":"visivel"}).json()["rows"] == [["•••","visivel"]]
+    assert client.get(path, params={"sort":"email"}).status_code == 400
+
+
+def test_report_section_order_is_saved(client):
+    sections = [{"title":"Resumo","body":"Contexto"},{"title":"Notas","body":"Resultados"}]
+    data = {"description":"Teste","sql":"SELECT COUNT(*) FROM retail_sales","sections":sections}
+    report = client.post(DEMO+"/artifacts/report", json={"title":"Relatório ordenado","data":data})
+    assert report.status_code == 201
+    report_id = report.json()["id"]
+    data["sections"].reverse()
+    result = client.put(DEMO+f"/artifacts/report/{report_id}", json={"title":"Editado","data":data})
+    assert result.status_code == 200
+    saved = next(item for item in client.get(DEMO+"/artifacts/report").json() if item["id"] == report_id)
+    assert [item["title"] for item in saved["data"]["sections"]] == ["Notas","Resumo"]
+    invalid = {"title":"Inválido","data":{**data,"sections":[{"title":"","body":"Sem título"}]}}
+    assert client.post(DEMO+"/artifacts/report", json=invalid).status_code == 400

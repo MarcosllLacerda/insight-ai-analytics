@@ -95,3 +95,33 @@ test('cria e seleciona um workspace por preferências', async ({page, request}) 
     if(workspace) await request.delete('/api/workspaces/'+workspace.id)
   }
 })
+
+test('recupera o histórico e o original após recarregar o catálogo', async ({page, request}) => {
+  const response=await request.post('/api/workspaces',{data:{name:'Teste originais no navegador'}})
+  expect(response.ok()).toBeTruthy()
+  const workspace=await response.json()
+  try {
+    await page.goto('/#dados')
+    await page.getByLabel('Workspace ativo').selectOption(workspace.id)
+    await page.getByRole('button',{name:'Importar dados'}).click()
+    await page.getByLabel('Arquivos para importar').setInputFiles({
+      name:'amostra.csv', mimeType:'text/csv', buffer:Buffer.from('codigo,medida\n001,3\n002,4\n'),
+    })
+    await page.getByLabel('Conservar os arquivos originais neste workspace').check()
+    await page.getByRole('button',{name:'Importar',exact:true}).click()
+    await expect(page.getByText('2 aceitos · 0 rejeitados · 0 convertidos')).toBeVisible()
+    await page.getByRole('button',{name:'Concluir'}).click()
+    await page.reload()
+    await page.getByRole('button',{name:/Importação · 1\/1 arquivos/}).click()
+    await expect(page.getByText('2 aceitos · 0 rejeitados · 0 convertidos')).toBeVisible()
+    await page.getByRole('button',{name:'Concluir'}).click()
+    await page.getByRole('button',{name:'Originais',exact:true}).click()
+    const original=page.getByRole('link',{name:'amostra.csv',exact:true})
+    const href=await original.getAttribute('href')
+    expect(href).toContain('/originals/')
+    const bytes=await request.get(href!)
+    expect(await bytes.text()).toBe('codigo,medida\n001,3\n002,4\n')
+  } finally {
+    await request.delete('/api/workspaces/'+workspace.id)
+  }
+})
