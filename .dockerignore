@@ -1,0 +1,11 @@
+.git
+.venv
+.env
+.env.*
+.insight
+**/__pycache__
+**/node_modules
+frontend/dist
+frontend/playwright-report
+frontend/test-results
+docs/screenshots

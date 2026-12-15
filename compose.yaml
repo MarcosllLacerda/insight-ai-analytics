@@ -1,0 +1,13 @@
+services:
+  insight:
+    build: .
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-llama-3.3-70b-versatile}
+      INSIGHT_MAX_UPLOAD_MB: ${INSIGHT_MAX_UPLOAD_MB:-32}
+    volumes:
+      - insight-data:/app/data
+volumes:
+  insight-data:

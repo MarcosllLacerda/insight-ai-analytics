@@ -1,0 +1,43 @@
+{
+  "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "python": "3.12.14",
+  "duckdb": "1.5.6",
+  "polars": "1.44.2",
+  "engine_threads": 1,
+  "scope": "Parquet e operadores em processo. O benchmark não usa HTTP ou upload.",
+  "results": [
+    {
+      "rows": 10000,
+      "parquet_bytes": 21869,
+      "write_ms": 6.59,
+      "arrow_read_ms": 55.7,
+      "profile_cold_ms": 21.72,
+      "profile_cache_hit_ms": 0.0,
+      "filter_ms": 2.79,
+      "aggregation_ms": 10.59,
+      "peak_process_rss_mib": 281.25
+    },
+    {
+      "rows": 100000,
+      "parquet_bytes": 141869,
+      "write_ms": 29.6,
+      "arrow_read_ms": 500.93,
+      "profile_cold_ms": 262.13,
+      "profile_cache_hit_ms": 0.0,
+      "filter_ms": 18.09,
+      "aggregation_ms": 71.02,
+      "peak_process_rss_mib": 311.67
+    },
+    {
+      "rows": 1000000,
+      "parquet_bytes": 1085768,
+      "write_ms": 59.24,
+      "arrow_read_ms": 188.54,
+      "profile_cold_ms": 902.9,
+      "profile_cache_hit_ms": 0.0,
+      "filter_ms": 6.55,
+      "aggregation_ms": 22.56,
+      "peak_process_rss_mib": 576.86
+    }
+  ]
+}
