@@ -10,3 +10,5 @@ O runner determinístico cobre 67 casos na seed 42017. As respostas de referênc
 | Chamadas reais à Groq | 0 |
 
 O teste de integração com mocks cobre consentimento, exclusão de colunas restritas, grounding por DuckDB, cache, esclarecimento e rejeição de planos indevidos. As métricas de desempenho real do provedor permanecem pendentes.
+
+Execute uma amostra real somente após configurar a credencial e o acesso a `api.groq.com`. Com `PYTHONPATH=backend`, use `uv run --locked python scripts/evaluate_groq.py --allow-provider --limit 5`. A opção explícita autoriza consumo real. Use `--limit 67` para considerar todos os casos sob os limites locais.

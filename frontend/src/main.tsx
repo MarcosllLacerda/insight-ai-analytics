@@ -34,7 +34,7 @@ const currentPage = () => routes.find(link => link.key === location.hash.slice(1
 export type PageContext = {
   base: string; dataset?: Dataset; datasets: Dataset[]; workspace: Workspace; profile?: Profile; profileLoading: boolean
   status?: AIStatus; history: History[]; navigate: (key: string) => void; select: (id: string) => void
-  refresh: () => void; openSQL: (value: string) => void; sqlDraft: string; importOpen: boolean; openImport: () => void
+  refresh: () => Promise<void>; openSQL: (value: string) => void; sqlDraft: string; importOpen: boolean; openImport: () => void
 }
 const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 15_000 } } })
 
@@ -65,7 +65,12 @@ function App() {
   const navigate = (key: string) => {location.hash = key; setRoute(key); setMobile(false); window.scrollTo(0, 0)}
   const openSQL = (value: string) => {setDraft(value); navigate('sql')}
   const openImport = () => {setImportOpen(true); navigate('dados')}
-  const refresh = () => {void queryClient.invalidateQueries({queryKey: [base]}); void queryClient.invalidateQueries({queryKey: ['workspaces']})}
+  const refresh = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({queryKey: [base]}),
+      queryClient.invalidateQueries({queryKey: ['workspaces']}),
+    ])
+  }
   useEffect(() => {
     const hash = () => setRoute(currentPage())
     const keyboard = (event: KeyboardEvent) => {

@@ -20,7 +20,7 @@ def check_shape(rows, columns):
         raise ValueError(f"Limite de {MAX_ROWS:,} linhas e {MAX_COLUMNS} colunas por tabela.")
 
 
-def bounded_rows(rows):
+def bounded_rows(rows, check=None):
     header = next(rows, None)
     if not header or len(header) > MAX_COLUMNS:
         raise ValueError("Cabeçalho ausente ou muito largo.")
@@ -29,6 +29,8 @@ def bounded_rows(rows):
         raise ValueError("O cabeçalho deve ter nomes únicos e preenchidos.")
     records = []
     for index, row in enumerate(rows, 2):
+        if check and index % 2048 == 0:
+            check()
         if index > MAX_ROWS + 1 or (index * len(names)) > 2_000_000:
             raise ValueError("Planilha excede o limite de células.")
         if len(row) != len(names):
@@ -38,7 +40,7 @@ def bounded_rows(rows):
     return pl.DataFrame(records, schema=names, orient="row", infer_schema_length=None, strict=False)
 
 
-def parse_file(filename, payload, delimiter=None, encoding="utf-8", sheet=None, header=True, types=None):
+def parse_file(filename, payload, delimiter=None, encoding="utf-8", sheet=None, header=True, types=None, check=None):
     ext = Path(filename).suffix.lower()
     stream = io.BytesIO(payload)
     if not payload:
@@ -60,7 +62,7 @@ def parse_file(filename, payload, delimiter=None, encoding="utf-8", sheet=None, 
             first = next(reader, [])
             from itertools import chain
             reader = chain(([f"column_{i+1}" for i in range(len(first))], first), reader)
-        frame = bounded_rows(reader)
+        frame = bounded_rows(reader, check)
         frame = frame.with_columns(pl.col(pl.String).replace("", None))
         for name in frame.columns:
             col = frame[name].drop_nulls()
@@ -111,7 +113,7 @@ def parse_file(filename, payload, delimiter=None, encoding="utf-8", sheet=None, 
                 raise ValueError("Planilha não encontrada.")
             worksheet = book[sheet] if sheet else book.active
             check_shape(worksheet.max_row or 1, worksheet.max_column or 1)
-            frame = bounded_rows(worksheet.values)
+            frame = bounded_rows(worksheet.values, check)
         finally:
             book.close()
     elif ext == ".xls":
@@ -126,12 +128,14 @@ def parse_file(filename, payload, delimiter=None, encoding="utf-8", sheet=None, 
                         else bool(cell.value) if cell.ctype == xlrd.XL_CELL_BOOLEAN
                         else None if cell.ctype in (xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK)
                         else cell.value for cell in worksheet.row(index)]
-            frame = bounded_rows(row(index) for index in range(worksheet.nrows))
+            frame = bounded_rows((row(index) for index in range(worksheet.nrows)), check)
         finally:
             book.release_resources()
     else:
         raise ValueError("Formato não suportado. Use CSV, TSV, JSON, JSON Lines, Parquet, XLSX ou XLS.")
     check_shape(frame.height, frame.width)
+    if check:
+        check()
     if types:
         allowed = {"text": pl.String, "integer": pl.Int64, "decimal": pl.Float64,
                    "date": pl.Date, "boolean": pl.Boolean}

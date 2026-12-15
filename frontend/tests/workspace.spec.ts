@@ -72,11 +72,26 @@ test('calcula uma visualização e o relatório demonstrativo', async ({page}) =
 test('responde contagem local com evidência sem enviar dados ao provedor', async ({page}) => {
   await page.goto('/#ia')
   await expect(page.getByText('Groq não configurado',{exact:true})).toBeVisible()
-  await page.getByRole('button',{name:'Quantos registros estão disponíveis?'}).click()
+  await page.locator('.suggestions').getByRole('button',{name:'Quantos registros estão disponíveis?'}).click()
   await page.getByRole('button',{name:'Enviar pergunta'}).click()
   await expect(page.getByRole('cell',{name:'2602',exact:true})).toBeVisible({timeout:18_000})
   await page.getByText('Evidências e SQL executado').click()
   await expect(page.getByText('retail_sales · v1',{exact:true})).toBeVisible()
   await page.getByRole('button',{name:'Abrir SQL Studio'}).click()
   await expect(page.locator('.monaco-editor')).toBeVisible()
+})
+
+test('cria e seleciona um workspace por preferências', async ({page, request}) => {
+  const name = 'Workspace de verificação ' + Date.now()
+  try {
+    await page.goto('/#preferencias')
+    await page.getByLabel('Novo workspace').fill(name)
+    await page.getByRole('button',{name:'Criar',exact:true}).click()
+    await expect(page.getByLabel('Nome',{exact:true})).toHaveValue(name)
+    await expect(page.getByLabel('Dataset ativo')).toHaveValue('')
+  } finally {
+    const available=await (await request.get('/api/workspaces')).json()
+    const workspace=available.find((item:{name:string;id:string})=>item.name===name)
+    if(workspace) await request.delete('/api/workspaces/'+workspace.id)
+  }
 })

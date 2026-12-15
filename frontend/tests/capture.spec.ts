@@ -26,6 +26,11 @@ test('capture os onze módulos reais',async({page})=>{
       await page.getByRole('button',{name:'Executar consulta'}).click()
       await expect(page.getByRole('cell',{name:'Eletrônicos',exact:true})).toBeVisible()
     }
+    if(route==='ia'){
+      await page.locator('.suggestions').getByRole('button',{name:'Quantos registros estão disponíveis?'}).click()
+      await page.getByRole('button',{name:'Enviar pergunta'}).click()
+      await expect(page.getByRole('cell',{name:'2602',exact:true})).toBeVisible()
+    }
     if(route==='visualizacoes'){
       await page.getByRole('button',{name:'Gerar prévia'}).click()
       await expect(page.getByRole('img')).toBeVisible()
@@ -38,7 +43,13 @@ test('capture os onze módulos reais',async({page})=>{
     await page.screenshot({path:path.join(output,file+'.png'),fullPage:true,animations:'disabled'})
   }
   await page.setViewportSize({width:390,height:844})
-  await page.goto('/#inicio')
-  await expect(page.getByRole('img',{name:'Gráfico de Receita com 12 valores'})).toBeVisible()
-  await page.screenshot({path:path.join(output,'01-home-mobile.png'),fullPage:true,animations:'disabled'})
+  for(const [route,title] of modules){
+    await page.goto('/#'+route)
+    await expect(page.getByRole('heading',{name:title,exact:true})).toBeVisible()
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth),title).toBeLessThanOrEqual(390)
+    if(route==='inicio'){
+      await expect(page.getByRole('img',{name:'Gráfico de Receita com 12 valores'})).toBeVisible()
+      await page.screenshot({path:path.join(output,'01-home-mobile.png'),fullPage:true,animations:'disabled'})
+    }
+  }
 })

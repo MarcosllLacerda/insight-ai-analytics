@@ -14,6 +14,7 @@ function ImportDialog({ctx, close}: {ctx: PageContext; close: () => void}) {
   const [files, setFiles] = useState<File[]>([])
   const [results, setResults] = useState<ImportResult[]>([])
   const [busy, setBusy] = useState(false)
+  const [runID, setRunID] = useState('')
   const [failure, setFailure] = useState<unknown>()
   const [options, setOptions] = useState(false)
   const [delimiter, setDelimiter] = useState('')
@@ -21,10 +22,24 @@ function ImportDialog({ctx, close}: {ctx: PageContext; close: () => void}) {
   const [sheet, setSheet] = useState('')
   const [header, setHeader] = useState(true)
   const [types, setTypes] = useState<Record<string, string>>({})
+  const progress = useQuery({
+    queryKey: [ctx.base, 'import', runID],
+    queryFn: () => api<{stage:string; completed?:number; total?:number; filename?:string}>(ctx.base+'/datasets/import/'+runID+'/status'),
+    enabled: busy && !!runID, refetchInterval: busy ? 400 : false,
+  })
+  async function cancel() {
+    try {
+      const result = await api<{cancelled:boolean}>(ctx.base+'/datasets/import/'+runID+'/cancel','POST')
+      if (!result.cancelled) setFailure(new Error('O lote ainda está sendo enviado ou já terminou.'))
+      void progress.refetch()
+    } catch(error) {setFailure(error)}
+  }
   async function run(preview: boolean) {
-    setBusy(true); setFailure(undefined)
+    const id = crypto.randomUUID()
+    setBusy(true); setFailure(undefined); setRunID(id)
     try {
       const form = new FormData()
+      form.append('run_id', id)
       files.forEach(file => form.append('files', file))
       form.append('preview', String(preview)); form.append('encoding', encoding); form.append('header', String(header))
       if (delimiter) form.append('delimiter', delimiter)
@@ -37,7 +52,7 @@ function ImportDialog({ctx, close}: {ctx: PageContext; close: () => void}) {
     } catch (error) {setFailure(error)} finally {setBusy(false)}
   }
   return <div className="overlay"><section className="dialog large-dialog" role="dialog" aria-modal="true" aria-label="Importar dados">
-    <div className="panel-heading"><div><h2>Importar dados</h2><p>Revise os arquivos antes de adicioná-los ao workspace.</p></div><button className="icon-button" onClick={close} aria-label="Fechar importação"><X size={20}/></button></div>
+    <div className="panel-heading"><div><h2>Importar dados</h2><p>Revise os arquivos antes de adicioná-los ao workspace.</p></div><button className="icon-button" onClick={close} disabled={busy} aria-label="Fechar importação"><X size={20}/></button></div>
     <div className="dialog-body stack">
       <label className="dropzone" onDragOver={event => event.preventDefault()} onDrop={event => {event.preventDefault(); setFiles(Array.from(event.dataTransfer.files)); setResults([]); setTypes({})}}>
         <Upload size={26}/><strong>Arraste arquivos ou clique para selecionar</strong><small>CSV, TSV, XLSX, XLS, JSON, JSON Lines e Parquet</small>
@@ -51,6 +66,10 @@ function ImportDialog({ctx, close}: {ctx: PageContext; close: () => void}) {
         <label>Planilha Excel<input value={sheet} onChange={event => setSheet(event.target.value)} placeholder="Primeira planilha"/></label>
         <label className="checkbox"><input type="checkbox" checked={header} onChange={event => setHeader(event.target.checked)}/> Primeira linha é cabeçalho</label>
       </div>}
+      {busy && <div role="status" className="info-box">
+        {progress.data?.stage==='cancelled' ? 'Cancelando o lote…' :
+          progress.data?.filename ? `${progress.data.completed} de ${progress.data.total} concluídos · ${progress.data.filename}` : 'Enviando arquivos…'}
+      </div>}
       <ErrorBox error={failure}/>
       {results.map(item => <div key={item.filename} className="import-result">
         <strong>{item.filename}</strong>{item.error ? <ErrorBox error={item.error}/> : <p>{number(item.accepted)} aceitos · {number(item.rejected ?? 0)} rejeitados · {number(item.transformed)} convertidos</p>}
@@ -60,7 +79,7 @@ function ImportDialog({ctx, close}: {ctx: PageContext; close: () => void}) {
         </select></label>)}</div></details>}
       </div>)}
     </div>
-    <div className="dialog-actions"><button className="button secondary" onClick={close}>{results.some(item => item.dataset) ? 'Concluir' : 'Fechar'}</button><button className="button secondary" disabled={!files.length || busy} onClick={() => void run(true)}>Pré-visualizar</button><button className="button primary" disabled={!files.length || busy} onClick={() => void run(false)}><Upload size={15}/>{busy ? 'Processando…' : 'Importar'}</button></div>
+    <div className="dialog-actions">{busy && <button className="button secondary" onClick={()=>void cancel()}>Cancelar processamento</button>}<button className="button secondary" onClick={close} disabled={busy}>{results.some(item => item.dataset) ? 'Concluir' : 'Fechar'}</button><button className="button secondary" disabled={!files.length || busy} onClick={() => void run(true)}>Pré-visualizar</button><button className="button primary" disabled={!files.length || busy} onClick={() => void run(false)}><Upload size={15}/>{busy ? 'Processando…' : 'Importar'}</button></div>
   </section></div>
 }
 
@@ -266,7 +285,7 @@ export function PreferencesPage({ctx, changeWorkspace}: {ctx:PageContext; change
   }
   async function create(event:FormEvent) {
     event.preventDefault();setError(undefined)
-    try {const workspace=await api<Workspace>('/workspaces','POST',{name:newName});ctx.refresh();changeWorkspace(workspace.id)} catch(err){setError(err)}
+    try {const workspace=await api<Workspace>('/workspaces','POST',{name:newName});await ctx.refresh();changeWorkspace(workspace.id)} catch(err){setError(err)}
   }
   async function remove() {
     if (!window.confirm(`Excluir o workspace "${name}" e seus dados?`)) return

@@ -275,3 +275,36 @@ def test_ai_local_counts_without_consent_or_provider(client):
     assert response.json()["mode"] == "local"
     assert response.json()["result"]["rows"] == [[2602]]
     assert client.get(DEMO+"/ai/status").json()["tokens_today"] == 0
+
+
+def test_import_cancels_before_publishing_in_progress_file(client, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from uuid import uuid4
+
+    from insight import analytics
+
+    parsing, resume = Event(), Event()
+    parser = analytics.parse_file
+
+    def wait_for_cancel(*args):
+        parsing.set()
+        assert resume.wait(5)
+        return parser(*args)
+
+    monkeypatch.setattr(analytics, "parse_file", wait_for_cancel)
+    run_id = uuid4().hex
+    base = DEMO + "/datasets/import"
+    with ThreadPoolExecutor(max_workers=1) as threads:
+        active = threads.submit(client.post, base, data={"run_id":run_id},
+                                files={"files":("cancel-me.csv",b"col\n1\n2\n")})
+        try:
+            assert parsing.wait(5)
+            progress = client.get(f"{base}/{run_id}/status").json()
+            assert progress["stage"] == "parsing" and progress["completed"] == 0
+            assert client.post(f"{base}/{run_id}/cancel").json()["cancelled"] is True
+        finally:
+            resume.set()
+        assert active.result(timeout=5).json()[0]["cancelled"] is True
+    names = {item["table_name"] for item in client.get(DEMO+"/datasets").json()}
+    assert "cancel_me" not in names

@@ -16,7 +16,7 @@
 
 - [ ] Provedor Groq real e métricas de avaliação com credencial e rede configuradas.
 - [ ] Fidelidade à referência em imagem após receber o arquivo.
-- [ ] Ingestão em streaming integral, trabalho em segundo plano com progresso e cancelamento de lote, e gestão de originais.
+- [ ] Ingestão em streaming integral, persistência de jobs após reinício e gestão de originais. O processamento atual oferece progresso por arquivo e cancelamento cooperativo.
 - [ ] Sugestão e confirmação de relacionamentos arbitrários e de métricas mais estruturadas. A demo publica relações conhecidas.
 - [ ] Mais tipos de gráfico, relatórios com seções rearranjáveis, e conectores para bancos locais externos.
 - [ ] Políticas avançadas de qualidade, mascaramento na visualização e controles de exportação por usuário.

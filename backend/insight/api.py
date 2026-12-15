@@ -2,6 +2,7 @@ import csv
 import json
 import logging
 import os
+import re
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from pathlib import Path
@@ -23,7 +24,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from . import ai, analytics, sql, store
+from . import ai, analytics, imports, sql, store
 from . import statistics as analysis_stats
 
 UPLOAD_LIMIT = int(os.environ.get("INSIGHT_MAX_UPLOAD_MB", "32")) * 1024 * 1024
@@ -239,6 +240,7 @@ async def import_datasets(
     delimiter: Annotated[str | None, Form()] = None, encoding: Annotated[str, Form()] = "utf-8",
     sheet: Annotated[str | None, Form()] = None, header: Annotated[bool, Form()] = True,
     column_types: Annotated[str | None, Form()] = None,
+    run_id: Annotated[str | None, Form(pattern=r"^[a-zA-Z0-9-]{10,64}$")] = None,
 ):
     require_workspace(wid)
     if len(files) > 10:
@@ -248,31 +250,65 @@ async def import_datasets(
         raise ValueError("Os tipos de coluna devem ser fornecidos como um objeto JSON.")
     if encoding not in {"utf-8", "utf-8-sig", "latin-1", "cp1252"}:
         raise ValueError("Codificação não suportada.")
+    run_id = run_id or store.identifier()
+    job = imports.register(wid, run_id, len(files))
     results = []
-    for file in files:
-        name = Path((file.filename or "dataset").replace("\\", "/")).name[:180]
-        try:
-            raw = await file.read(UPLOAD_LIMIT + 1)
-            if len(raw) > UPLOAD_LIMIT:
-                raise ValueError(f"Arquivo excede {UPLOAD_LIMIT // 1024 // 1024} MiB.")
-            frame = await run_in_threadpool(analytics.parse_file, name, raw, delimiter, encoding, sheet, header, types)
-            record = {"filename": name, "accepted": frame.height, "rejected": 0, "transformed": frame.height if types else 0,
-                      "schema": {key: str(value) for key, value in frame.schema.items()},
-                      "sample": analytics.safe_json(frame.head(12).to_dicts())}
-            if not preview:
-                record["dataset"] = await run_in_threadpool(
-                    store.save_frame, wid, Path(name).stem, Path(name).stem, frame, "upload",
-                )
-            results.append(record)
-        except (ValueError, KeyError, TypeError, csv.Error, BadZipFile, OSError, pl.exceptions.PolarsError) as exc:
-            message = str(exc) if type(exc) is ValueError else "Formato inválido ou tipos incompatíveis."
-            results.append({"filename": name, "accepted": 0, "rejected": None, "error": message})
-        except Exception:
-            results.append({"filename": name, "accepted": 0, "rejected": None,
-                            "error": "O arquivo não pôde ser interpretado no formato informado."})
-        finally:
+    try:
+        for file in files:
+            name = Path((file.filename or "dataset").replace("\\", "/")).name[:180]
+            job.filename = name
+            job.stage = "reading"
+            try:
+                job.check()
+                raw = await file.read(UPLOAD_LIMIT + 1)
+                if len(raw) > UPLOAD_LIMIT:
+                    raise ValueError(f"Arquivo excede {UPLOAD_LIMIT // 1024 // 1024} MiB.")
+                job.stage = "parsing"
+                frame = await run_in_threadpool(analytics.parse_file, name, raw, delimiter, encoding,
+                                                sheet, header, types, job.check)
+                job.check()
+                record = {"filename": name, "accepted": frame.height, "rejected": 0,
+                          "transformed": frame.height if types else 0,
+                          "schema": {key: str(value) for key, value in frame.schema.items()},
+                          "sample": analytics.safe_json(frame.head(12).to_dicts())}
+                if not preview:
+                    job.stage = "saving"
+                    record["dataset"] = await run_in_threadpool(
+                        job.publish, wid, Path(name).stem, Path(name).stem, frame, "upload",
+                    )
+                results.append(record)
+            except imports.ImportCancelled as exc:
+                results.append({"filename": name, "accepted": 0, "rejected": None, "error": str(exc),
+                                "cancelled": True})
+                break
+            except (ValueError, KeyError, TypeError, csv.Error, BadZipFile, OSError, pl.exceptions.PolarsError) as exc:
+                message = str(exc) if type(exc) is ValueError else "Formato inválido ou tipos incompatíveis."
+                results.append({"filename": name, "accepted": 0, "rejected": None, "error": message})
+            except Exception:
+                results.append({"filename": name, "accepted": 0, "rejected": None,
+                                "error": "O arquivo não pôde ser interpretado no formato informado."})
+            job.completed += 1
+        return results
+    finally:
+        imports.finish(wid, run_id)
+        for file in files:
             await file.close()
-    return results
+
+
+@api.get("/workspaces/{wid}/datasets/import/{run_id}/status")
+def import_status(wid: str, run_id: str):
+    require_workspace(wid)
+    job = imports.find(wid, run_id)
+    return job.snapshot() if job else {"stage": "unavailable"}
+
+
+@api.post("/workspaces/{wid}/datasets/import/{run_id}/cancel")
+def cancel_import(wid: str, run_id: str):
+    require_workspace(wid)
+    job = imports.find(wid, run_id)
+    if job:
+        job.cancel()
+    return {"cancelled": job is not None}
 
 
 @api.patch("/workspaces/{wid}/datasets/{did}")
@@ -416,6 +452,10 @@ def validate_artifact(wid, kind, data):
                 raise ValueError("Eixos inválidos para este dataset.")
             if data.get("type") not in {"bar", "line", "area", "pie"} or data.get("aggregation") not in {"count", "sum", "avg"}:
                 raise ValueError("Configuração de gráfico inválida.")
+            if not isinstance(data.get("color"), str) or not re.fullmatch(r"#[0-9A-Fa-f]{6}", data["color"]):
+                raise ValueError("Informe uma cor hexadecimal válida.")
+            if data["metric"] == "*" and data["aggregation"] != "count":
+                raise ValueError("A métrica Registros admite apenas contagem.")
     if kind in {"query", "report"} and data.get("sql"):
         try:
             _, tables = sql.validate(data["sql"], store.datasets(wid))
