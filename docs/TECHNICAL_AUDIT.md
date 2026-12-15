@@ -10,6 +10,7 @@
 | Média | Artefatos dependem da existência da fonte | Evidências guardam versão e hash. Exclusões podem desatualizar consultas e artefatos salvos. |
 | Média | A confiança TLS do host não é herdada pelo build Docker | O build com proxy usou a CA gerenciada por segredo temporário de BuildKit. A verificação TLS continuou ativa. |
 | Média | Arquivos copiados para o contêiner podiam pertencer ao root e ter leitura restrita | O build passou a copiar código e frontend com o usuário do contêiner como proprietário. O smoke verificou a inicialização e uma consulta real. |
+| Baixa | O encerramento da CI falhou ao salvar o cache do setup-uv após os testes | O workflow desabilita esse cache. A instalação continua reproduzível a partir do lockfile. |
 | Baixa | O editor Monaco aumenta o tamanho do build | A rota carrega seu chunk sob demanda. O gráfico inicial foi ajustado para renderizar sem animação pendente. |
 | Baixa | Textos e resultados persistidos localmente podem conter informações sensíveis | Volume fora do Git e fluxo de privacidade documentado. Chaves são lidas do ambiente. |
 
