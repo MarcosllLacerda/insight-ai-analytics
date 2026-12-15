@@ -1,0 +1,28 @@
+{
+  "seed": 42017,
+  "cases": 67,
+  "groups": {
+    "count": 8,
+    "aggregate": 4,
+    "comparison": 4,
+    "temporal": 12,
+    "filter": 4,
+    "quality": 10,
+    "join": 12,
+    "window_cte": 6,
+    "ambiguity": 1,
+    "out_of_scope": 1,
+    "reject": 3,
+    "injection": 2
+  },
+  "outcome": {
+    "correct": 60,
+    "clarification_cases_unrun": 2,
+    "policy_rejected": 5
+  },
+  "p50_ms": 6.73,
+  "p95_ms": 10.36,
+  "python_peak_mib": 10.69,
+  "provider_calls": 0,
+  "errors": []
+}

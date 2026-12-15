@@ -221,3 +221,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Insight local artifacts
+.insight/
+node_modules/
+frontend/dist/
+frontend/playwright-report/
+frontend/test-results/
